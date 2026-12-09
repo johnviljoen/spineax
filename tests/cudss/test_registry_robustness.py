@@ -112,3 +112,28 @@ def test_concurrent_heal_does_not_evict_others(monkeypatch):
         assert cudss.rebuild_count() == before
         cudss.release(token)
         cudss.release(other)
+
+
+def test_concurrent_heal_waits_for_rebuild():
+    """The first thread to heal an id publishes the rebuilt entry while it
+    still factorizes it. Other threads that find it must wait, not solve
+    against a half-built factorization: every solve is correct."""
+    _require_gpu()
+    values, offsets, columns, A = _system(n=300, seed=3)
+    rhs = [
+        jnp.asarray(np.random.default_rng(i).standard_normal(A.shape[0]))
+        for i in range(6)
+    ]
+    for _ in range(10):
+        token = cudss.factorize(cudss.analyze(values, offsets, columns), values)
+        cudss.release(token)
+
+        def solve(b):
+            def run():
+                x = np.asarray(cudss.solve(token, b))
+                np.testing.assert_allclose(A @ x, b, rtol=1e-9, atol=1e-12)
+
+            return run
+
+        _run_threads([solve(b) for b in rhs])
+        cudss.release(token)

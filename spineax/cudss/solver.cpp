@@ -598,11 +598,15 @@ static ffi::Error PbatchTokenSolve(
                                        downcast_id, solve_only, pivot_id,
                                        matching_id, &e);
             err.failure()) return err;
+        lease.operation_lk = std::unique_lock<std::mutex>(e->operation_mu);
         CUDSS_TOKEN_CHECK(cudssExecute(e->handle, CUDSS_PHASE_FACTORIZATION,
             e->config, e->data, e->A, e->x_dummy, e->b_dummy),
             "cudssExecute factorization (rebuild)");
         auto& r = BatchTokenRegistry::instance();
         r.rebuilds.fetch_add(1);
+        // Published while this thread holds operation_mu, so a concurrent
+        // call with the same id waits for the rest of this phase instead of
+        // driving the handle alongside it.
         r.insert(e, lease.token_id);
     } else {
         // SOLVE never reads A's values (spineax runs cuDSS-internal IR
@@ -699,11 +703,15 @@ static ffi::Error PbatchTokenQuery(
                                        downcast_id, solve_only, pivot_id,
                                        matching_id, &e);
             err.failure()) return err;
+        lease.operation_lk = std::unique_lock<std::mutex>(e->operation_mu);
         CUDSS_TOKEN_CHECK(cudssExecute(e->handle, CUDSS_PHASE_FACTORIZATION,
             e->config, e->data, e->A, e->x_dummy, e->b_dummy),
             "cudssExecute factorization (rebuild)");
         auto& r = BatchTokenRegistry::instance();
         r.rebuilds.fetch_add(1);
+        // Published while this thread holds operation_mu, so a concurrent
+        // call with the same id waits for the rest of this phase instead of
+        // driving the handle alongside it.
         r.insert(e, lease.token_id);
     } else {
         // repoint = size + structure-fingerprint validation (query reads no
