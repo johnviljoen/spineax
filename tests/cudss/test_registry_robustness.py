@@ -1,0 +1,114 @@
+"""Regression tests for the token registry's eviction and heal paths.
+
+The fixed races depend on thread timing, so these tests cannot force the
+bad interleaving every run. They drive the paths hard from several threads
+and check the invariants the fixes guarantee: correct results, no hang,
+the cache bound, and no needless eviction.
+"""
+
+import threading
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+jax.config.update("jax_enable_x64", True)
+
+from spineax import cudss
+
+
+def _require_gpu():
+    if not jax.devices("gpu"):
+        pytest.skip("CUDA device required for cuDSS tests")
+
+
+def _system(n=60, seed=0):
+    """Diagonally dominant symmetric matrix, upper-triangle CSR + dense."""
+    rng = np.random.default_rng(seed)
+    A = rng.standard_normal((n, n))
+    A = A + A.T + n * np.eye(n)
+    mask = np.triu(np.ones((n, n), dtype=bool))
+    columns = jnp.asarray(np.nonzero(mask)[1].astype(np.int32))
+    offsets = jnp.asarray(
+        np.concatenate([[0], np.cumsum(mask.sum(1))]).astype(np.int32)
+    )
+    return jnp.asarray(A[mask]), offsets, columns, A
+
+
+def _run_threads(fns, timeout=120):
+    """Run fns concurrently (released together); re-raise the first error."""
+    errors = []
+    start = threading.Barrier(len(fns))
+
+    def wrap(fn):
+        def run():
+            try:
+                start.wait()
+                fn()
+            except BaseException as e:  # noqa: BLE001
+                errors.append(e)
+
+        return run
+
+    threads = [threading.Thread(target=wrap(fn)) for fn in fns]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout)
+    assert not any(t.is_alive() for t in threads), "threads hung"
+    if errors:
+        raise errors[0]
+
+
+def test_concurrent_eviction(monkeypatch):
+    """Threads that keep evicting each other's entries (cache of 1) while
+    their GPU work is in flight: evicted entries are destroyed outside the
+    registry lock, so nothing hangs, every result is right, and the cache
+    stays within its bound."""
+    _require_gpu()
+    monkeypatch.setenv("SPINEAX_FACTOR_CACHE", "1")
+    assert cudss.cache_capacity() == 1
+    systems = [_system(n=200, seed=s) for s in range(4)]
+
+    def worker(values, offsets, columns, A):
+        def run():
+            b = jnp.ones(A.shape[0])
+            for k in range(10):
+                t = cudss.analyze(values, offsets, columns)
+                t = cudss.factorize(t, (k + 1) * values)
+                x = np.asarray(cudss.solve(t, b))
+                np.testing.assert_allclose((k + 1) * A @ x, b, rtol=1e-9)
+                cudss.registry_size()  # takes the registry lock mid-churn
+
+        return run
+
+    _run_threads([worker(*s) for s in systems])
+    assert cudss.registry_size() <= 1
+
+
+def test_concurrent_heal_does_not_evict_others(monkeypatch):
+    """Several threads heal the same released id at once. They must not
+    insert it twice and so evict another resident entry for nothing."""
+    _require_gpu()
+    monkeypatch.setenv("SPINEAX_FACTOR_CACHE", "2")
+    values, offsets, columns, A = _system(seed=1)
+    other_v, other_o, other_c, other_A = _system(seed=2)
+    b = jnp.ones(A.shape[0])
+    for _ in range(10):
+        other = cudss.factorize(cudss.analyze(other_v, other_o, other_c), other_v)
+        token = cudss.factorize(cudss.analyze(values, offsets, columns), values)
+        cudss.solve(other, b).block_until_ready()  # both resident
+        cudss.release(token)
+
+        def heal():
+            x = np.asarray(cudss.solve(token, b))
+            np.testing.assert_allclose(A @ x, b, rtol=1e-10)
+
+        _run_threads([heal] * 4)
+        before = cudss.rebuild_count()
+        x = np.asarray(cudss.solve(other, b))  # still resident: no rebuild
+        np.testing.assert_allclose(other_A @ x, b, rtol=1e-10)
+        assert cudss.rebuild_count() == before
+        cudss.release(token)
+        cudss.release(other)

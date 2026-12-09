@@ -135,17 +135,38 @@ struct BatchTokenRegistry {
         return id;
     }
     // Register under `id` (0 = mint fresh), evicting LRU overflow.
+    // Evicted entries are destroyed AFTER `mu` is released: their destructor
+    // waits for the entry's GPU work, which must not stall every other
+    // caller of the registry.
     int32_t insert(std::shared_ptr<BatchFactorEntry> entry, int32_t id = 0) {
-        std::lock_guard<std::mutex> lk(mu);
-        while (entries.size() >= capacity() && !lru.empty()) {
-            int32_t old = lru.back();
-            lru.pop_back();
-            entries.erase(old);
+        std::vector<std::shared_ptr<BatchFactorEntry>> victims;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (id == 0) id = fresh_id_locked();
+            auto found = entries.find(id);
+            if (found != entries.end()) {
+                // Already there: two threads healed the same evicted id.
+                // Both built the same state, so replace it in place; the
+                // cache does not grow and nothing else needs evicting.
+                victims.push_back(std::move(found->second));
+                found->second = std::move(entry);
+                lru.remove(id);
+            } else {
+                // New id: make room first.
+                while (entries.size() >= capacity() && !lru.empty()) {
+                    int32_t old = lru.back();
+                    lru.pop_back();
+                    auto it = entries.find(old);
+                    if (it != entries.end()) {
+                        victims.push_back(std::move(it->second));
+                        entries.erase(it);
+                    }
+                }
+                entries[id] = std::move(entry);
+            }
+            lru.push_front(id);
         }
-        if (id == 0) id = fresh_id_locked();
-        entries[id] = std::move(entry);
-        lru.push_front(id);
-        return id;
+        return id;  // victims destroyed here, outside the lock
     }
     // Rename a live entry: a numeric phase consumes its input state's name.
     int32_t rekey(int32_t old_id, const std::shared_ptr<BatchFactorEntry>& e) {
@@ -158,9 +179,16 @@ struct BatchTokenRegistry {
         return id;
     }
     bool release(int32_t id) {
-        std::lock_guard<std::mutex> lk(mu);
-        lru.remove(id);
-        return entries.erase(id) > 0;
+        std::shared_ptr<BatchFactorEntry> victim;
+        bool found;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            lru.remove(id);
+            auto it = entries.find(id);
+            found = it != entries.end();
+            if (found) { victim = std::move(it->second); entries.erase(it); }
+        }
+        return found;  // victim destroyed here, outside the lock
     }
     bool maps_to(int32_t id, const std::shared_ptr<BatchFactorEntry>& entry) {
         std::lock_guard<std::mutex> lk(mu);
