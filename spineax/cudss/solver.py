@@ -111,6 +111,7 @@ class FactorToken(eqx.Module):
     downcast_id: int = eqx.field(static=True)
     solve_only: bool = eqx.field(static=True)
     pivot_id: int = eqx.field(static=True)
+    matching_id: int = eqx.field(static=True)
     transposed: bool = eqx.field(static=True, default=False)
     conjugated: bool = eqx.field(static=True, default=False)
 
@@ -319,6 +320,7 @@ _CFG_KEYS = (
     "downcast_id",
     "solve_only",
     "pivot_id",
+    "matching_id",
 )
 
 
@@ -500,6 +502,15 @@ _PIVOT_IDS = {
     "local_block": 5,
     "bunch_kaufman": 6,
 }
+_MATCHING_IDS = {
+    "none": 0,
+    "max_diag_count": 1,
+    "max_min_diag": 2,
+    "max_min_diag_alt": 3,
+    "max_diag_sum": 4,
+    "max_diag_product": 5,
+    "auto": 6,
+}
 
 
 def _knob_id(table, value, what):
@@ -527,6 +538,7 @@ def analyze(
     downcast_factors: str | int = "disabled",
     solve_only: bool = False,
     pivoting: str | int = "auto",
+    matching: str | int = "auto",
 ) -> FactorToken:
     """``mtype_id``: "general", "symmetric", "hermitian", "spd" or "hpd".
     ``mview_id``: "full", "upper" or "lower".
@@ -538,6 +550,8 @@ def analyze(
     ``block_diagonal`` in FP64; ``disabled`` keeps full precision.
     ``solve_only`` releases factorization workspace and forbids numeric updates.
     ``pivoting`` selects cuDSS pivoting. Use ``diagonal`` for per-matrix inertia.
+    ``matching`` selects cuDSS matching and scaling. "auto" lets cuDSS choose by
+    matrix type; "none" disables it (the cuDSS 0.8 default).
     Precision changes require checking residuals and, when needed, refinement.
     Every knob also accepts the raw cuDSS enum int.
 
@@ -558,6 +572,11 @@ def analyze(
         )
     if solve_only and reordering_id in (1, 2):
         raise ValueError("solve_only=True is unsupported with BTF/COLAMD reordering")
+    matching_id = _knob_id(_MATCHING_IDS, matching, "matching")
+    if matching_id not in _MATCHING_IDS.values():
+        raise ValueError("matching must be a cudssMatchingAlg_t value (0-6)")
+    if matching_id not in (0, 6) and reordering_id in (1, 2):
+        raise ValueError("matching must be auto or none with BTF/COLAMD reordering")
     cfg = (
         int(device_id),
         mtype_id,
@@ -568,6 +587,7 @@ def analyze(
         _knob_id(_DOWNCAST_IDS, downcast_factors, "downcast_factors"),
         bool(solve_only),
         pivot_id,
+        matching_id,
     )
     core = _make_analyze_ad(_suffix(jnp.dtype(csr_values.dtype)), cfg)
     return core(
@@ -1039,6 +1059,7 @@ def _transpose_solve_general(token, rhs, nsteps):
         downcast_factors=token.downcast_id,
         solve_only=token.solve_only,
         pivoting=token.pivot_id,
+        matching=token.matching_id,
     )
     t_token = factorize(t_token, t_token.values)
     t_token = dataclasses.replace(t_token, conjugated=token.conjugated)
@@ -1368,6 +1389,7 @@ class CuDSS(lx.AbstractLinearSolver):
     downcast_factors: str = "disabled"  # Check residuals when reducing precision.
     solve_only: bool = False  # Reanalyze before changing matrix values.
     pivoting: str = "auto"
+    matching: str = "auto"
 
     # explicit phases ----------------------------------------------------------
 
@@ -1388,6 +1410,7 @@ class CuDSS(lx.AbstractLinearSolver):
             downcast_factors=self.downcast_factors,
             solve_only=self.solve_only,
             pivoting=self.pivoting,
+            matching=self.matching,
         )
 
     def factorize(self, token, operator):

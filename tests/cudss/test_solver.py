@@ -8,7 +8,7 @@ import pytest
 jax.config.update("jax_enable_x64", True)
 
 from spineax import cudss
-from spineax.cudss.solver import _transpose_csr
+from spineax.cudss.solver import _MATCHING_IDS, _transpose_csr
 
 
 def _require_gpu():
@@ -579,6 +579,88 @@ def test_inertia_indefinite(pivoting, mtype, offdiag):
         if pivoting != "diagonal":
             assert jnp.all(data["diag"].real > 0)
         cudss.release(token)
+
+
+_COLAMD_NO_INERTIA = pytest.mark.xfail(
+    reason="COLAMD reorderings factor with global row/col pivoting (LU-style); "
+    "the factor diagonal carries no inertia and cuDSS reports 0 0",
+    strict=True,
+)
+
+
+@pytest.mark.parametrize(
+    "reordering",
+    [
+        "default",
+        pytest.param("btf_colamd", marks=_COLAMD_NO_INERTIA),
+        pytest.param("colamd", marks=_COLAMD_NO_INERTIA),
+        "amd",
+        "nested_dissection",
+        "none",
+    ],
+)
+def test_inertia_indefinite_per_reordering(reordering):
+    """Diagonal pivoting gives the right inertia for every reordering that
+    accepts it (COLAMD does not, and has no inertia)."""
+    _require_gpu()
+    values, offsets, columns, A = _sym_system(n=40, shift=0.0, seed=12)
+    b = jnp.asarray(np.random.default_rng(3).standard_normal(A.shape[0]))
+    eigs = np.linalg.eigvalsh(np.asarray(A))
+    expected = [int((eigs > 0).sum()), int((eigs < 0).sum())]
+    pivoting = "auto" if "colamd" in reordering else "diagonal"
+
+    token = cudss.analyze(
+        values, offsets, columns, reordering=reordering, pivoting=pivoting
+    )
+    token = cudss.factorize(token, values)
+    x = cudss.solve(token, b)
+    np.testing.assert_allclose(np.asarray(A @ x), np.asarray(b), atol=1e-8)
+    inertia = cudss.inertia(cudss.query(token))
+    np.testing.assert_array_equal(np.asarray(inertia), expected)
+
+
+# matching =====================================================================
+@pytest.mark.parametrize("matching", list(_MATCHING_IDS))
+def test_matching_options(matching):
+    """Every matching option solves a badly scaled indefinite system, before and
+    after a rebuild, and keeps the inertia: scaling S A S does not change signs."""
+    _require_gpu()
+    values, offsets, columns, A = _sym_system(n=40, shift=0.0, seed=12)
+    n = A.shape[0]
+    d = jnp.asarray(10.0 ** np.random.default_rng(5).uniform(-3, 3, n))
+    rows = jnp.repeat(jnp.arange(n), jnp.diff(offsets))
+    values = values * d[rows] * d[columns]
+    A = np.asarray(A) * np.asarray(d)[:, None] * np.asarray(d)[None, :]
+    x_true = np.random.default_rng(3).standard_normal(n) / np.asarray(d)
+    b = jnp.asarray(A @ x_true)
+    eigs = np.linalg.eigvalsh(A / np.outer(d, d))  # same inertia (Sylvester)
+    expected = [int((eigs > 0).sum()), int((eigs < 0).sum())]
+
+    token = cudss.analyze(
+        values, offsets, columns, pivoting="diagonal", matching=matching
+    )
+    token = cudss.factorize(token, values)
+    for _ in range(2):
+        x = np.asarray(cudss.solve(token, b))
+        np.testing.assert_allclose(x * d, x_true * d, rtol=1e-6, atol=1e-6)
+        data = cudss.query(token)
+        np.testing.assert_array_equal(np.asarray(cudss.inertia(data)), expected)
+        if matching == "none":
+            assert jnp.all(data["scale_row"] == 0)
+        cudss.release(token)  # the rebuild must use the same matching
+
+
+def test_matching_rejects_unknown():
+    values, offsets, columns, _ = _sym_system()
+    for bad in ("default", 7, -1):
+        with pytest.raises(ValueError, match="matching"):
+            cudss.analyze(values, offsets, columns, matching=bad)
+    for alg in ("btf_colamd", "colamd"):
+        with pytest.raises(ValueError, match="matching"):
+            cudss.analyze(
+                values, offsets, columns, matching="max_diag_sum", reordering=alg
+            )
+    assert cudss.CuDSS().matching == "auto"
 
 
 def test_inertia_heterogeneous_batch_attribution():
