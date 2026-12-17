@@ -8,11 +8,13 @@ the cache bound, and no needless eviction.
 
 import dataclasses
 import threading
+import time
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import scipy.sparse as sp
 
 jax.config.update("jax_enable_x64", True)
 
@@ -156,3 +158,59 @@ def test_concurrent_heal_waits_for_rebuild():
 
         _run_threads([solve(b) for b in rhs])
         cudss.release(token)
+
+
+@pytest.mark.parametrize("ngpu", [1, 2])
+def test_solve_while_another_thread_runs_jax(ngpu):
+    """The CUDA driver can drop a cudaStreamWaitEvent on XLA's stream while
+    another thread launches an XLA command buffer on it
+    (https://github.com/openxla/xla/issues/52488). A solve that relied on such
+    a wait gave silently wrong results in 1 to 2% of the refined solves here."""
+    _require_gpu()
+    gpus = jax.devices("gpu")
+    if len(gpus) < ngpu:
+        pytest.skip(f"needs {ngpu} GPUs")
+    devices = (
+        {}
+        if ngpu == 1
+        else {"devices": tuple(g.local_hardware_id for g in gpus[:ngpu])}
+    )
+    # A sparse general matrix: with the symmetric one the timing hid the bug.
+    rng = np.random.default_rng(0)
+    n = 80
+    A = rng.standard_normal((n, n)) * (rng.random((n, n)) < 0.3) + n * np.eye(n)
+    S = sp.csr_matrix(A)
+    values = jnp.asarray(S.data)
+    offsets, columns = jnp.asarray(S.indptr), jnp.asarray(S.indices)
+    token = cudss.analyze(
+        values, offsets, columns, mtype_id="general", mview_id="full", **devices
+    )
+    token = cudss.factorize(token, values)
+    # Alternate right-hand sides, so a stale solution is never right by luck.
+    rhs = jnp.asarray(rng.standard_normal((8, n)))
+    rhs = [(b, np.asarray(b)) for b in rhs]
+    refined = jax.jit(lambda t, b: cudss.solve(t, b, ir_nsteps=1))
+
+    @jax.jit
+    def command_buffer(x):
+        for _ in range(6):
+            x = jnp.tanh(x @ x.T) * 0.5 + x * 0.5
+        return x
+
+    end = time.monotonic() + 10
+    wrong = []
+
+    def solves():
+        while time.monotonic() < end:
+            for b, b_np in rhs:
+                x = np.asarray(refined(token, b))
+                if not np.linalg.norm(A @ x - b_np) < 1e-10 * np.linalg.norm(b_np):
+                    wrong.append(x)
+
+    def other_jax_work():
+        x = jnp.full((32, 32), 0.01)
+        while time.monotonic() < end:
+            command_buffer(x).block_until_ready()
+
+    _run_threads([solves, other_jax_work])
+    assert not wrong, f"{len(wrong)} wrong solves"

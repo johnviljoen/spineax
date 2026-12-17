@@ -19,8 +19,27 @@ This currently supports:
 - ***all*** cuDSS ***solvers*** (general, symmetric, symmetric positive defnite, hermitian, hermitian positive definite) ([example](examples/cudss/solver_types.py))
 - ***all*** cuDSS ***outputs*** ([example](examples/cudss/outputs.py), even in the batched case!)
 - Batches of ***heterogeneous sparsity patterns***, and even ***heterogeneous sizes***! ([example](examples/cudss/heterogeneous_batch.py))
+- ***multi-GPU*** factorizations within one node via cuDSS MG mode ([usage](#multi-gpu))
 
 We have also added a ***new Lineax-based API***, which is now the recommended method of interfacing with spineax ([example](examples/cudss/lineax_solver.py)).
+
+## Multi-GPU
+
+One factorization can be spread over several GPUs of a node (cuDSS MG mode), to solve systems that do not fit on one GPU. List the GPUs with `devices`:
+
+```python
+from spineax import cudss
+
+token = cudss.analyze(values, offsets, columns, devices=(0, 3))
+token = cudss.factorize(token, values)
+x = cudss.solve(token, b)
+
+solver = cudss.CuDSS(devices=(0, 3))  # the same through Lineax
+```
+
+- The matrix, right-hand side and solution stay on the GPU they are on, which must be in `devices`. cuDSS spreads the factors and the work.
+- Set `XLA_PYTHON_CLIENT_PREALLOCATE=false`, otherwise JAX reserves most of the memory on every GPU and leaves little for cuDSS.
+- The `colamd` and `btf_colamd` reorderings are not supported.
 
 # Installation
 

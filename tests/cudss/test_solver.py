@@ -663,6 +663,24 @@ def test_matching_rejects_unknown():
     assert cudss.CuDSS().matching == "auto"
 
 
+def test_factorization_follows_the_arrays():
+    """Arrays on the last GPU factorize and solve there without naming it;
+    device_id is deprecated and ignored."""
+    _require_gpu()
+    gpu = jax.devices("gpu")[-1]
+    values, offsets, columns, A = _sym_system()
+    values, offsets, columns = jax.device_put((values, offsets, columns), gpu)
+    b = jax.device_put(jnp.ones(A.shape[0]), gpu)
+    with pytest.warns(DeprecationWarning, match="device_id"):
+        token = cudss.analyze(values, offsets, columns, device_id=0)
+    token = cudss.factorize(token, values)
+    for _ in range(2):
+        x = cudss.solve(token, b)
+        assert x.devices() == {gpu}
+        np.testing.assert_allclose(np.asarray(A) @ np.asarray(x), b, rtol=1e-8)
+        cudss.release(token)  # the rebuild must stay on the same GPU
+
+
 def test_inertia_heterogeneous_batch_attribution():
     """Per-block inertia must land on the RIGHT blocks.
 

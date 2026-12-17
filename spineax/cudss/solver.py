@@ -1,4 +1,6 @@
 import dataclasses
+import operator
+import warnings
 from functools import cache
 
 import equinox as eqx
@@ -104,7 +106,7 @@ class FactorToken(eqx.Module):
     batch_size: int = eqx.field(static=True)  # 1 unless minted by the explicit door
     mtype_id: int = eqx.field(static=True)
     mview_id: int = eqx.field(static=True)
-    device_id: int = eqx.field(static=True)
+    devices: tuple = eqx.field(static=True)  # sorted; () = single GPU
     reordering_id: int = eqx.field(static=True)  # cudssReorderingAlg_t 0-5
     memory_id: int = eqx.field(static=True)  # 0 device, 1 hybrid host+device
     emulation_bits: int = eqx.field(static=True)
@@ -270,7 +272,12 @@ def _ffi_lowering(ctx, *operands, name, out_avals, attrs, has_side_effect):
         call_target_name=_ir.StringAttr.get(name),
         has_side_effect=_ir.BoolAttr.get(has_side_effect),
         backend_config=_ir.DictAttr.get(
-            {k: _ir.IntegerAttr.get(i64, int(v)) for k, v in attrs}
+            {
+                k: _ir.DenseI64ArrayAttr.get(v)
+                if isinstance(v, tuple)
+                else _ir.IntegerAttr.get(i64, int(v))
+                for k, v in attrs
+            }
         ),
         api_version=_ir.IntegerAttr.get(
             _ir.IntegerType.get_signless(32), _FFI_API_VERSION
@@ -294,7 +301,8 @@ def _ffi_call4(name, out_specs, *operands, has_side_effect=True, **attrs):
     """Emit one spineax typed-FFI custom call (explicit api_version 4).
 
     ``out_specs`` is a tuple of ShapeDtypeStructs; returns a list of arrays.
-    Integer ``attrs`` become i64 FFI attributes (solver.cpp Attr<int64_t>).
+    Integer ``attrs`` become i64 FFI attributes (solver.cpp Attr<int64_t>),
+    tuples i64 arrays (Attr<ffi::Span<const int64_t>>).
     """
     out_avals = tuple(_ShapedArray(s.shape, jnp.dtype(s.dtype)) for s in out_specs)
     return _ffi_p.bind(
@@ -306,12 +314,12 @@ def _ffi_call4(name, out_specs, *operands, has_side_effect=True, **attrs):
     )
 
 
-# The per-entry cuDSS config, threaded as ONE tuple of i64 FFI attrs. It
+# The per-entry cuDSS config, threaded as ONE tuple of FFI attrs. It
 # rides every phase call (not just analyze) so a non-resident id (renamed
 # away by a later numeric phase, or LRU-evicted) can be rebuilt in the
 # handler from the call's own operands (self-healing; see solver.cpp).
 _CFG_KEYS = (
-    "device_id",
+    "devices",
     "mtype_id",
     "mview_id",
     "reordering_id",
@@ -524,6 +532,24 @@ def _knob_id(table, value, what):
         ) from None
 
 
+def _device_tuple(devices) -> tuple:
+    """``devices=(0, 1, 3)`` as a sorted tuple of CUDA ordinals; () means
+    single GPU. The handler checks them against the calling GPU."""
+    if devices is None:
+        return ()
+    try:
+        ordinals = tuple(sorted(operator.index(d) for d in devices))
+    except TypeError:
+        raise TypeError(
+            f"spineax tokens: devices must be GPU numbers like (0, 1), got {devices!r}"
+        ) from None
+    if not ordinals:
+        raise ValueError("spineax tokens: devices=() names no GPU")
+    if len(set(ordinals)) != len(ordinals):
+        raise ValueError(f"spineax tokens: devices lists a GPU twice: {devices!r}")
+    return ordinals
+
+
 def analyze(
     csr_values,
     csr_offsets,
@@ -531,7 +557,7 @@ def analyze(
     *,
     mtype_id: str | int = "symmetric",
     mview_id: str | int = "upper",
-    device_id=0,
+    devices=None,
     reordering: str | int = "default",
     memory: str | int = "device",
     emulation_bits: int = 0,
@@ -539,6 +565,7 @@ def analyze(
     solve_only: bool = False,
     pivoting: str | int = "auto",
     matching: str | int = "auto",
+    device_id=None,
 ) -> FactorToken:
     """``mtype_id``: "general", "symmetric", "hermitian", "spd" or "hpd".
     ``mview_id``: "full", "upper" or "lower".
@@ -555,8 +582,30 @@ def analyze(
     Precision changes require checking residuals and, when needed, refinement.
     Every knob also accepts the raw cuDSS enum int.
 
+    The factorization lives on the GPU holding the arrays. ``device_id`` is
+    deprecated and ignored.
+
+    Multi-GPU (cuDSS MG mode, one node): ``devices=(0, 1, 3)`` spreads the
+    factorization over exactly these GPUs. None (the default) does not mean
+    all GPUs: it is the plain single-GPU mode, on the GPU holding the arrays.
+    The numbers are CUDA ordinals (``jax.Device.local_hardware_id``) and must
+    include the GPU holding the arrays. The arrays stay there; cuDSS moves
+    the work. MG mode does not support the
+    btf_colamd/colamd reorderings, and its phases block the host. JAX
+    preallocates most of every GPU it sees, so set
+    ``XLA_PYTHON_CLIENT_PREALLOCATE=false`` (or a small
+    ``XLA_PYTHON_CLIENT_MEM_FRACTION``) to leave room for cuDSS on the
+    other GPUs.
+
     Column indices may be unsorted but must be unique within each row.
     """
+    if device_id is not None:
+        warnings.warn(
+            "spineax: device_id is ignored; the factorization runs on the GPU "
+            "that holds the arrays",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     reordering_id = _knob_id(_REORDERING_IDS, reordering, "reordering")
     mtype_id = _knob_id(_MTYPE_IDS, mtype_id, "mtype")
     pivot_id = _knob_id(_PIVOT_IDS, pivoting, "pivoting")
@@ -577,8 +626,14 @@ def analyze(
         raise ValueError("matching must be a cudssMatchingAlg_t value (0-6)")
     if matching_id not in (0, 6) and reordering_id in (1, 2):
         raise ValueError("matching must be auto or none with BTF/COLAMD reordering")
+    devices = _device_tuple(devices)
+    if len(devices) > 1 and reordering_id in (1, 2):
+        raise ValueError(
+            "spineax tokens: cuDSS multi-GPU mode does not support the "
+            "btf_colamd/colamd reorderings"
+        )
     cfg = (
-        int(device_id),
+        devices,
         mtype_id,
         _knob_id(_MVIEW_IDS, mview_id, "mview"),
         reordering_id,
@@ -1052,7 +1107,6 @@ def _transpose_solve_general(token, rhs, nsteps):
         t_cols,
         mtype_id=0,
         mview_id=0,
-        device_id=token.device_id,
         reordering=token.reordering_id,
         memory=token.memory_id,
         emulation_bits=token.emulation_bits,
@@ -1390,6 +1444,8 @@ class CuDSS(lx.AbstractLinearSolver):
     solve_only: bool = False  # Reanalyze before changing matrix values.
     pivoting: str = "auto"
     matching: str = "auto"
+    # cuDSS multi-GPU mode: the GPU numbers to use (see ``analyze``)
+    devices: tuple | None = None
 
     # explicit phases ----------------------------------------------------------
 
@@ -1411,6 +1467,7 @@ class CuDSS(lx.AbstractLinearSolver):
             solve_only=self.solve_only,
             pivoting=self.pivoting,
             matching=self.matching,
+            devices=self.devices,
         )
 
     def factorize(self, token, operator):

@@ -28,14 +28,13 @@ def test_solver_types(mtype):
     LHS1 = jsparse.BCSR.fromdense(m1)
     csr_offsets1, csr_columns1, csr_values1 = LHS1.indptr, LHS1.indices, LHS1.data
 
-    # we are passing the whole LHS matrix in FULL (mview_id=0), on GPU 0
+    # we are passing the whole LHS matrix in FULL (mview_id=0)
     token = cudss.analyze(
         csr_values1,
         csr_offsets1,
         csr_columns1,
         mtype_id=mtype,
         mview_id="full",
-        device_id=0,
     )
     token = cudss.factorize(token, csr_values1)
     x = cudss.solve(token, b1)
