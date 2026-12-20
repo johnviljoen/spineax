@@ -78,7 +78,8 @@ struct BatchFactorEntry {
     cudssMatrix_t A = nullptr;
     cudssMatrix_t x_dummy = nullptr;
     cudssMatrix_t b_dummy = nullptr;
-    cudaEvent_t done = nullptr;    // completion of this entry's last phase - keeps streams alive
+    cudaStream_t stream = nullptr; // XLA's stream at analysis; cuDSS stays on it
+    cudaEvent_t done = nullptr;    // recorded after each phase; the destructor waits for it
     uint32_t fp[2] = {0, 0};       // structure fingerprint from analysis
     int64_t block_n = 0, block_nnz = 0, batch = 0;  // system N = batch*block_n
     size_t elem_size = 0;
@@ -265,8 +266,14 @@ static ffi::Error token_begin_phase(cudaStream_t stream,
                 " token ids for an entry with batch size " +
                 std::to_string(e->batch));
         }
-        CUDA_TOKEN_CHECK(cudaStreamWaitEvent(stream, e->done, 0));
-        CUDSS_TOKEN_CHECK(cudssSetStream(e->handle, stream), "cudssSetStream");
+        // cuDSS 1.0 ignores cudssSetStream after analysis (CUDSS-1632). XLA
+        // uses one compute stream per GPU, so this never triggers today; if
+        // it did, XLA could read results before cuDSS has written them.
+        if (stream != e->stream) {
+            return ffi::Error::Internal(
+                "spineax token: called on a different CUDA stream than the "
+                "analysis; cuDSS cannot switch streams");
+        }
         out->entry = std::move(e);
         out->operation_lk = std::move(operation_lk);
         return ffi::Error::Success();
@@ -345,6 +352,7 @@ static ffi::Error create_entry(
 
     auto e = std::make_shared<BatchFactorEntry>();
     CUDA_TOKEN_CHECK(cudaEventCreateWithFlags(&e->done, cudaEventDisableTiming));
+    e->stream = stream;
     // The analyzed pattern's fingerprint: every later phase verifies its
     // structure content against this (see batch_token_repoint).
     CUDA_TOKEN_CHECK(cudaMemcpyAsync(e->fp, fingerprint_buf.typed_data(),
@@ -744,8 +752,9 @@ static ffi::Error PbatchTokenQuery(
                              &written) != CUDSS_STATUS_SUCCESS) { \
                 for (int i_ = 0; i_ < (COUNT); ++i_) tmp_[i_] = FALLBACK; \
             } \
-            CUDA_TOKEN_CHECK(cudaMemcpy((BUF)->typed_data(), tmp_, sizeof(tmp_), \
-                                        cudaMemcpyHostToDevice)); \
+            CUDA_TOKEN_CHECK(cudaMemcpyAsync((BUF)->typed_data(), tmp_, \
+                                             sizeof(tmp_), \
+                                             cudaMemcpyHostToDevice, stream)); \
         } while (0)
 
     // device-side arrays: dataGet writes the device buffer directly
@@ -753,7 +762,8 @@ static ffi::Error PbatchTokenQuery(
         do { \
             if (cudssDataGet(e->handle, e->data, PARAM, (BUF)->typed_data(), \
                              (BYTES), &written) != CUDSS_STATUS_SUCCESS) { \
-                CUDA_TOKEN_CHECK(cudaMemset((BUF)->typed_data(), 0, (BYTES))); \
+                CUDA_TOKEN_CHECK(cudaMemsetAsync((BUF)->typed_data(), 0, \
+                                                 (BYTES), stream)); \
             } \
         } while (0)
 

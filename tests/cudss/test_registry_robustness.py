@@ -1,4 +1,4 @@
-"""Regression tests for the token registry's eviction and heal paths.
+"""Regression tests for the token registry's error, eviction and heal paths.
 
 The fixed races depend on thread timing, so these tests cannot force the
 bad interleaving every run. They drive the paths hard from several threads
@@ -6,6 +6,7 @@ and check the invariants the fixes guarantee: correct results, no hang,
 the cache bound, and no needless eviction.
 """
 
+import dataclasses
 import threading
 
 import jax
@@ -59,6 +60,24 @@ def _run_threads(fns, timeout=120):
     assert not any(t.is_alive() for t in threads), "threads hung"
     if errors:
         raise errors[0]
+
+
+def test_error_mid_phase_keeps_entry_usable():
+    """A phase that fails halfway (here: a CSR pattern that does not match the
+    analyzed one) must release the entry: the next phases run and are correct."""
+    _require_gpu()
+    values, offsets, columns, A = _system()
+    token = cudss.factorize(cudss.analyze(values, offsets, columns), values)
+    # same shapes, different pattern content: fingerprint mismatch
+    bad = dataclasses.replace(token, columns=jnp.roll(token.columns, 1))
+    b = jnp.arange(1.0, A.shape[0] + 1)
+    for _ in range(20):
+        with pytest.raises(Exception, match="fingerprint"):
+            cudss.solve(bad, b).block_until_ready()
+        x = cudss.solve(token, b)
+        np.testing.assert_allclose(A @ np.asarray(x), b, rtol=1e-10)
+    token = cudss.refactorize(token, 2 * values)
+    np.testing.assert_allclose(2 * A @ np.asarray(cudss.solve(token, b)), b, rtol=1e-10)
 
 
 def test_concurrent_eviction(monkeypatch):
