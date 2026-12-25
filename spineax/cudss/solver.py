@@ -112,6 +112,14 @@ class FactorToken(eqx.Module):
     solve_only: bool = eqx.field(static=True)
     transposed: bool = eqx.field(static=True, default=False)
     conjugated: bool = eqx.field(static=True, default=False)
+    mg_mask: int = eqx.field(static=True, default=0)  # MG devices bitmask, 0 = one GPU
+
+    @property
+    def devices(self) -> tuple[int, ...] | None:
+        """The GPUs this factorization spans in cuDSS MG mode, ``device_id``
+        first; None for an ordinary single-GPU token (``analyze``'s
+        ``devices`` argument, normalized)."""
+        return _mg_devices(self.mg_mask, self.device_id)
 
 
 def _structure_fingerprint(offsets_bd, columns_bd):
@@ -317,6 +325,7 @@ _CFG_KEYS = (
     "emulation_bits",
     "downcast_id",
     "solve_only",
+    "mg_mask",
 )
 
 
@@ -488,6 +497,46 @@ _REORDERING_IDS = {
     "none": 5,
 }
 _MEMORY_IDS = {"device": 0, "hybrid": 1}
+_MG_MAX_DEVICES = 16  # cuDSS limit on CUDSS_CONFIG_DEVICE_COUNT
+
+
+def _mg_mask(devices, device_id) -> int:
+    """``devices`` -> the i64 bitmask the FFI handlers decode (0 = no MG).
+
+    ``device_id`` (where the operands and the XLA stream live) must be one of
+    the devices; cuDSS is handed it first, the rest in ascending order.
+    None is the ordinary single-GPU handle; any tuple, even one device,
+    selects MG mode.
+    """
+    if devices is None:
+        return 0
+    devs = [int(d) for d in devices]
+    if len(set(devs)) != len(devs) or any(d < 0 or d > 62 for d in devs):
+        raise ValueError(
+            f"spineax tokens: devices must be distinct GPU "
+            f"ordinals in 0..62, got {tuple(devices)}"
+        )
+    if device_id not in devs:
+        raise ValueError(
+            f"spineax tokens: device_id {device_id} must be one "
+            f"of devices {tuple(devs)} (the operands live there)"
+        )
+    if len(devs) > _MG_MAX_DEVICES:
+        raise ValueError(
+            f"spineax tokens: cuDSS MG mode takes at most "
+            f"{_MG_MAX_DEVICES} devices, got {len(devs)}"
+        )
+    return sum(1 << d for d in devs)
+
+
+def _mg_devices(mask, device_id) -> tuple[int, ...] | None:
+    if not mask:
+        return None
+    return (device_id,) + tuple(
+        d for d in range(63) if (mask >> d) & 1 and d != device_id
+    )
+
+
 _DOWNCAST_IDS = {"disabled": 0, "block_diagonal": 1, "diagonal": 2}
 
 
@@ -515,6 +564,7 @@ def analyze(
     emulation_bits: int = 0,
     downcast_factors: str | int = "disabled",
     solve_only: bool = False,
+    devices=None,
 ) -> FactorToken:
     """``mtype_id``: "general", "symmetric", "hermitian", "spd" or "hpd".
     ``mview_id``: "full", "upper" or "lower".
@@ -527,10 +577,22 @@ def analyze(
     ``solve_only`` releases factorization workspace and forbids numeric updates.
     Precision changes require checking residuals and, when needed, refinement.
     Every knob also accepts the raw cuDSS enum int.
+    ``devices``: GPU ordinals for cuDSS multi-GPU (MG) mode, e.g. ``(0, 1)``:
+    one process factorizes and solves across them. The CSR arrays and
+    right-hand sides stay on ``device_id`` (which must be listed); cuDSS
+    distributes the work. MG phases are synchronous, and the "btf_colamd" /
+    "colamd" reorderings are unavailable. None (default) is the ordinary
+    single-GPU path; a one-device tuple runs MG mode on that one GPU.
 
     Column indices may be unsorted but must be unique within each row.
     """
     reordering_id = _knob_id(_REORDERING_IDS, reordering, "reordering")
+    mg_mask = _mg_mask(devices, int(device_id))
+    if mg_mask and reordering_id in (1, 2):
+        raise ValueError(
+            "spineax tokens: cuDSS MG mode (devices=...) does "
+            "not support the btf_colamd / colamd reorderings"
+        )
     if solve_only and reordering_id in (1, 2):
         raise ValueError("solve_only=True is unsupported with BTF/COLAMD reordering")
     cfg = (
@@ -542,6 +604,7 @@ def analyze(
         int(emulation_bits),
         _knob_id(_DOWNCAST_IDS, downcast_factors, "downcast_factors"),
         bool(solve_only),
+        mg_mask,
     )
     core = _make_analyze_ad(_suffix(jnp.dtype(csr_values.dtype)), cfg)
     return core(
@@ -1012,6 +1075,7 @@ def _transpose_solve_general(token, rhs, nsteps):
         emulation_bits=token.emulation_bits,
         downcast_factors=token.downcast_id,
         solve_only=token.solve_only,
+        devices=token.devices,
     )
     t_token = factorize(t_token, t_token.values)
     t_token = dataclasses.replace(t_token, conjugated=token.conjugated)
@@ -1312,6 +1376,13 @@ class CuDSS(lx.AbstractLinearSolver):
     emulation_bits: int = 0
     downcast_factors: str = "disabled"  # Check residuals when reducing precision.
     solve_only: bool = False  # Reanalyze before changing matrix values.
+    # cuDSS multi-GPU (MG) mode: GPU ordinals to span, None = one GPU
+    # (static: plain ints must not become tracers when the solver crosses jit)
+    devices: tuple[int, ...] | None = eqx.field(
+        static=True,
+        default=None,
+        converter=lambda d: None if d is None else tuple(int(i) for i in d),
+    )
 
     # explicit phases ----------------------------------------------------------
 
@@ -1331,6 +1402,7 @@ class CuDSS(lx.AbstractLinearSolver):
             emulation_bits=self.emulation_bits,
             downcast_factors=self.downcast_factors,
             solve_only=self.solve_only,
+            devices=self.devices,
         )
 
     def factorize(self, token, operator):

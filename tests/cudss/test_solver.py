@@ -1581,3 +1581,107 @@ def test_concurrent_refactors_branch_from_one_token():
         results = list(pool.map(lambda t: solve(t).block_until_ready(), states * 4))
     for matrix, result in zip(matrices * 4, results):
         assert _rel_err(matrix, result, b) < 1e-12
+
+
+def _mg_devices_or_skip(count):
+    gpus = jax.devices("gpu")
+    if len(gpus) < count:
+        pytest.skip(f"cuDSS MG test needs {count} GPUs, {len(gpus)} visible")
+    return tuple(range(count))
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_mg_mode_matches_single_gpu(count):
+    """devices=... (cuDSS MG mode) gives the single-GPU answers in every
+    phase, under jit and grad, for a block batch and after an eviction heal.
+
+    A one-device tuple still builds a cudssCreateMg handle, so the MG path
+    is exercised on a one-GPU machine; count=2 runs where two GPUs exist."""
+    _require_gpu()
+    devices = _mg_devices_or_skip(count)
+    values, offsets, columns, A = _sym_system(n=120, seed=41)
+    b = jnp.asarray(np.random.default_rng(42).standard_normal(A.shape[0]))
+
+    def run(vals, rhs, devs):
+        token = cudss.analyze(vals, offsets, columns, devices=devs)
+        return cudss.solve(cudss.factorize(token, vals), rhs)
+
+    ref = run(values, b, None)
+    token = cudss.factorize(
+        cudss.analyze(values, offsets, columns, devices=devices), values
+    )
+    assert token.devices == devices and token.mg_mask
+    assert _rel_err(A, cudss.solve(token, b), b) < _TOL[jnp.float64]
+    np.testing.assert_allclose(cudss.solve(token, b), ref, rtol=1e-12)
+
+    # jit: the operands come off XLA's stream, the factors off cuDSS's own
+    x_jit = jax.jit(lambda v, r: run(v, r, devices))(values, b)
+    np.testing.assert_allclose(x_jit, ref, rtol=1e-12)
+    loss = lambda devs: jax.jit(jax.grad(lambda v: jnp.sum(run(v, b, devs) ** 2)))(
+        values
+    )
+    np.testing.assert_allclose(loss(devices), loss(None), rtol=1e-10)
+
+    # refactorize, query, vmap (one block-diagonal MG entry)
+    t2 = cudss.refactorize(token, 2.0 * values)
+    assert _rel_err(2.0 * A, cudss.solve(t2, b), b) < _TOL[jnp.float64]
+    assert int(np.asarray(cudss.query(t2)["lu_nnz"])[0]) > 0
+    scales = jnp.asarray([1.0, 1.5, 3.0])
+    xs = jax.vmap(lambda s: run(s * values, b, devices))(scales)
+    for s, x in zip(scales, xs):
+        assert _rel_err(float(s) * A, x, b) < _TOL[jnp.float64]
+
+    # an evicted MG token heals with its MG config
+    for _ in range(cudss.cache_capacity()):
+        cudss.analyze(values, offsets, columns).id.block_until_ready()
+    before = cudss.rebuild_count()
+    np.testing.assert_allclose(cudss.solve(t2, b), ref / 2.0, rtol=1e-12)
+    assert cudss.rebuild_count() == before + 1
+
+
+def test_mg_mode_general_and_lineax():
+    """General (LU) MG tokens keep MG through the transpose re-analysis that
+    reverse mode needs, and the lineax front door takes devices too."""
+    import lineax as lx
+
+    _require_gpu()
+    values, offsets, columns, A = _general_complex_system()
+    b = jnp.asarray(np.random.default_rng(43).standard_normal(A.shape[0]) + 0j)
+
+    def loss(v, devs):
+        token = cudss.analyze(
+            v, offsets, columns, mtype_id="general", mview_id="full", devices=devs
+        )
+        return jnp.sum(jnp.abs(cudss.solve(cudss.factorize(token, v), b)) ** 2)
+
+    np.testing.assert_allclose(
+        jax.grad(loss)(values, (0,)), jax.grad(loss)(values, None), rtol=1e-10
+    )
+
+    # the lineax front door reads the full matrix (mview "full"), so hand it
+    # both triangles rather than _sym_system's upper-triangle storage
+    _, _, _, S = _sym_system(n=60, seed=44)
+    sym_offsets, sym_columns, sym_values = _csr_of(S)
+    rhs = jnp.ones(S.shape[0])
+    op = cudss.CSROperator(
+        sym_values, sym_offsets, sym_columns, tags=(lx.symmetric_tag,)
+    )
+    sol = lx.linear_solve(op, rhs, cudss.CuDSS(devices=[0]))
+    assert sol.state.devices == (0,)
+    assert _rel_err(S, sol.value, rhs) < _TOL[jnp.float64]
+
+
+def test_mg_mode_rejects_bad_device_sets():
+    _require_gpu()
+    values, offsets, columns, _ = _sym_system(n=20)
+    with pytest.raises(ValueError, match="must be one of devices"):
+        cudss.analyze(values, offsets, columns, devices=(1,))
+    with pytest.raises(ValueError, match="distinct"):
+        cudss.analyze(values, offsets, columns, devices=(0, 0))
+    with pytest.raises(ValueError, match="colamd"):
+        cudss.analyze(values, offsets, columns, devices=(0,), reordering="colamd")
+    with pytest.raises(Exception, match="does not exist"):
+        # a bit set past the visible device count is the C++ backstop
+        cudss.analyze(
+            values, offsets, columns, devices=(0, len(jax.devices("gpu")))
+        ).id.block_until_ready()

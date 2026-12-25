@@ -70,6 +70,35 @@ static ffi::Error validate_ffi_device(const int64_t device_id) {
     return ffi::Error::Success();
 }
 
+// MG device set, as an i64 attribute: bit d set = device d takes part, and
+// the FFI stream's device (device_id) leads the list (cudssCreateMg requires
+// the calling device to be device_indices[0]). 0 = single-GPU.
+static ffi::Error decode_mg_mask(const int64_t mg_mask, const int64_t device_id,
+                                 std::vector<int>* out) {
+    out->clear();
+    if (mg_mask == 0) return ffi::Error::Success();
+    if (mg_mask < 0 || !((mg_mask >> device_id) & 1)) {
+        return ffi::Error::Internal(
+            "spineax token: invalid mg_mask (the FFI device must be one of the "
+            "MG devices)");
+    }
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess) {
+        return ffi::Error::Internal("spineax token: cudaGetDeviceCount failed");
+    }
+    out->push_back(static_cast<int>(device_id));
+    for (int d = 0; d < 63; ++d) {
+        if (d == device_id || !((mg_mask >> d) & 1)) continue;
+        if (d >= ndev) {
+            return ffi::Error::Internal(
+                "spineax token: MG device " + std::to_string(d) +
+                " does not exist (" + std::to_string(ndev) + " visible)");
+        }
+        out->push_back(d);
+    }
+    return ffi::Error::Success();
+}
+
 struct BatchFactorEntry {
     std::mutex operation_mu;
     cudssHandle_t handle = nullptr;
@@ -86,6 +115,9 @@ struct BatchFactorEntry {
     cudssMatrixType_t mtype = CUDSS_MTYPE_SYMMETRIC;
     cudssMatrixViewType_t mview = CUDSS_MVIEW_UPPER;
     int64_t device_id = 0;
+    // Multi-GPU (cuDSS MG mode): the devices the factorization spans, the
+    // FFI stream's device first. Empty = an ordinary single-GPU handle.
+    std::vector<int> mg_devices;
 
     ~BatchFactorEntry() {
         int previous_device = -1;
@@ -238,7 +270,9 @@ static ffi::Error token_begin_phase(cudaStream_t stream,
                 std::to_string(e->batch));
         }
         CUDA_TOKEN_CHECK(cudaStreamWaitEvent(stream, e->done, 0));
-        CUDSS_TOKEN_CHECK(cudssSetStream(e->handle, stream), "cudssSetStream");
+        if (e->mg_devices.empty()) {
+            CUDSS_TOKEN_CHECK(cudssSetStream(e->handle, stream), "cudssSetStream");
+        }
         out->entry = std::move(e);
         out->operation_lk = std::move(operation_lk);
         return ffi::Error::Success();
@@ -289,6 +323,34 @@ static ffi::Error batch_token_repoint(
     return ffi::Error::Success();
 }
 
+// One cuDSS phase on the entry. A single-GPU handle runs on the FFI stream.
+// An MG handle runs on cuDSS's own per-device streams and returns only when
+// the phase is done ("all phases in MG mode are synchronous"), so the FFI
+// stream is drained first: the operands XLA produced on it must be ready.
+static cudssStatus_t execute(BatchFactorEntry* e, cudaStream_t stream,
+                             cudssPhase_t phase, cudssMatrix_t x,
+                             cudssMatrix_t b) {
+    if (e->mg_devices.empty()) {
+        return cudssExecute(e->handle, phase, e->config, e->data, e->A, x, b);
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        return CUDSS_STATUS_EXECUTION_FAILED;
+    }
+    cudssStatus_t status =
+        cudssExecute(e->handle, phase, e->config, e->data, e->A, x, b);
+    // Drain every MG device before XLA reads the results.
+    int previous_device = -1;
+    cudaGetDevice(&previous_device);
+    for (int d : e->mg_devices) {
+        if (cudaSetDevice(d) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess) {
+            status = CUDSS_STATUS_EXECUTION_FAILED;
+        }
+    }
+    if (previous_device >= 0) cudaSetDevice(previous_device);
+    return status;
+}
+
 // entry construction: cuDSS objects + block ANALYSIS ==========================
 // The Python wrappers hand over the ALREADY-EXPANDED block-diagonal structure.
 // Shared by analyze and by every phase's rebuild-on-miss path.
@@ -308,6 +370,7 @@ static ffi::Error create_entry(
     const int64_t emulation_bits,
     const int64_t downcast_id,
     const int64_t solve_only,
+    const int64_t mg_mask,
     std::shared_ptr<BatchFactorEntry>* out
 ) {
     using nat = typename get_native_data_type<T>::type;
@@ -341,6 +404,8 @@ static ffi::Error create_entry(
     e->elem_size = sizeof(nat);
     e->dtype = get_cudss_data_type<T>();
     e->device_id = device_id;
+    if (auto err = decode_mg_mask(mg_mask, device_id, &e->mg_devices);
+        err.failure()) return err;
 
     switch (mtype_id) {
         case 0: e->mtype = CUDSS_MTYPE_GENERAL; break;
@@ -359,9 +424,27 @@ static ffi::Error create_entry(
             "spineax pbatch token: invalid mview_id (0 full, 1 upper, 2 lower)");
     }
 
-    CUDSS_TOKEN_CHECK(cudssCreate(&e->handle), "cudssCreate");
-    CUDSS_TOKEN_CHECK(cudssSetStream(e->handle, stream), "cudssSetStream");
-    CUDSS_TOKEN_CHECK(cudssConfigCreate(&e->config), "cudssConfigCreate");
+    const bool mg = !e->mg_devices.empty();
+    if (mg) {
+        // MG mode: cuDSS runs every phase synchronously on per-device streams
+        // of its own; mg_execute orders them after the FFI stream.
+        int count = static_cast<int>(e->mg_devices.size());
+        CUDSS_TOKEN_CHECK(cudssCreateMg(&e->handle, count, e->mg_devices.data()),
+                          "cudssCreateMg");
+        CUDSS_TOKEN_CHECK(cudssConfigCreate(&e->config), "cudssConfigCreate");
+        // the config must name the same ordered devices (count first)
+        CUDSS_TOKEN_CHECK(cudssConfigSet(e->config, CUDSS_CONFIG_DEVICE_COUNT,
+                                         &count, sizeof(count)),
+                          "cudssConfigSet device count");
+        CUDSS_TOKEN_CHECK(cudssConfigSet(e->config, CUDSS_CONFIG_DEVICE_INDICES,
+                                         e->mg_devices.data(),
+                                         count * sizeof(int)),
+                          "cudssConfigSet device indices");
+    } else {
+        CUDSS_TOKEN_CHECK(cudssCreate(&e->handle), "cudssCreate");
+        CUDSS_TOKEN_CHECK(cudssSetStream(e->handle, stream), "cudssSetStream");
+        CUDSS_TOKEN_CHECK(cudssConfigCreate(&e->config), "cudssConfigCreate");
+    }
     int bits = static_cast<int>(emulation_bits);
     CUDSS_TOKEN_CHECK(cudssConfigSet(e->config, CUDSS_CONFIG_EMULATION_MANTISSA_BIT_COUNT,
         &bits, sizeof(bits)), "cudssConfigSet emulation precision");
@@ -382,6 +465,12 @@ static ffi::Error create_entry(
         return ffi::Error::Internal(
             "spineax pbatch token: invalid reordering_id (cudssReorderingAlg_t: "
             "0 default, 1 btf_colamd, 2 colamd, 3 amd, 4 nested_dissection, 5 none)");
+    }
+    if (mg && (reordering_id == CUDSS_REORDERING_ALG_BTF_COLAMD ||
+               reordering_id == CUDSS_REORDERING_ALG_COLAMD)) {
+        return ffi::Error::Internal(
+            "spineax token: cuDSS MG mode does not support the btf_colamd / "
+            "colamd reorderings");
     }
     if (reordering_id) {
         auto alg = static_cast<cudssReorderingAlg_t>(reordering_id);
@@ -418,8 +507,8 @@ static ffi::Error create_entry(
         const_cast<nat*>(csr_values_buf.typed_data()),
         e->dtype, CUDSS_LAYOUT_COL_MAJOR), "cudssMatrixCreateDn x (dummy)");
 
-    CUDSS_TOKEN_CHECK(cudssExecute(e->handle, CUDSS_PHASE_ANALYSIS,
-        e->config, e->data, e->A, e->x_dummy, e->b_dummy), "cudssExecute analysis");
+    CUDSS_TOKEN_CHECK(execute(e.get(), stream, CUDSS_PHASE_ANALYSIS,
+        e->x_dummy, e->b_dummy), "cudssExecute analysis");
     *out = std::move(e);
     return ffi::Error::Success();
 }
@@ -453,14 +542,15 @@ static ffi::Error PbatchTokenAnalyze(
     const int64_t memory_id,
     const int64_t emulation_bits,
     const int64_t downcast_id,
-    const int64_t solve_only
+    const int64_t solve_only,
+    const int64_t mg_mask
 ) {
     std::shared_ptr<BatchFactorEntry> e;
     if (auto err = create_entry<T>(stream, csr_values_buf, offsets_buf,
                                    columns_buf, fingerprint_buf, batch_size,
                                    device_id, mtype_id, mview_id,
                                    reordering_id, memory_id, emulation_bits,
-                                   downcast_id, solve_only, &e);
+                                   downcast_id, solve_only, mg_mask, &e);
         err.failure()) return err;
     CUDA_TOKEN_CHECK(cudaEventRecord(e->done, stream));
     int32_t id = BatchTokenRegistry::instance().insert(std::move(e));
@@ -484,7 +574,8 @@ static ffi::Error PbatchTokenNumeric(
     const int64_t memory_id,
     const int64_t emulation_bits,
     const int64_t downcast_id,
-    const int64_t solve_only
+    const int64_t solve_only,
+    const int64_t mg_mask
 ) {
     auto& r = BatchTokenRegistry::instance();
     PhaseLease lease;
@@ -502,7 +593,7 @@ static ffi::Error PbatchTokenNumeric(
                                        columns_buf, fingerprint_buf, 1,
                                        device_id, mtype_id, mview_id,
                                        reordering_id, memory_id, emulation_bits,
-                                       downcast_id, solve_only, &e);
+                                       downcast_id, solve_only, mg_mask, &e);
             err.failure()) return err;
         r.rebuilds.fetch_add(1);
     } else {
@@ -510,10 +601,10 @@ static ffi::Error PbatchTokenNumeric(
                                               columns_buf, fingerprint_buf,
                                               csr_values_buf); err.failure()) return err;
     }
-    CUDSS_TOKEN_CHECK(cudssExecute(e->handle,
+    CUDSS_TOKEN_CHECK(execute(e.get(), stream,
         (kRefactorize && !rebuilt) ? CUDSS_PHASE_REFACTORIZATION
                                    : CUDSS_PHASE_FACTORIZATION,
-        e->config, e->data, e->A, e->x_dummy, e->b_dummy),
+        e->x_dummy, e->b_dummy),
         "cudssExecute factorization");
     CUDA_TOKEN_CHECK(cudaEventRecord(e->done, stream));
 
@@ -542,7 +633,8 @@ static ffi::Error PbatchTokenSolve(
     const int64_t emulation_bits,
     const int64_t downcast_id,
     const int64_t solve_only,
-    const int64_t solve_mode
+    const int64_t solve_mode,
+    const int64_t mg_mask
 ) {
     PhaseLease lease;
     if (auto err = token_begin_phase<T>(stream, token_in, device_id, &lease);
@@ -557,10 +649,10 @@ static ffi::Error PbatchTokenSolve(
                                        columns_buf, fingerprint_buf, 1,
                                        device_id, mtype_id, mview_id,
                                        reordering_id, memory_id, emulation_bits,
-                                       downcast_id, solve_only, &e);
+                                       downcast_id, solve_only, mg_mask, &e);
             err.failure()) return err;
-        CUDSS_TOKEN_CHECK(cudssExecute(e->handle, CUDSS_PHASE_FACTORIZATION,
-            e->config, e->data, e->A, e->x_dummy, e->b_dummy),
+        CUDSS_TOKEN_CHECK(execute(e.get(), stream, CUDSS_PHASE_FACTORIZATION,
+            e->x_dummy, e->b_dummy),
             "cudssExecute factorization (rebuild)");
         auto& r = BatchTokenRegistry::instance();
         r.rebuilds.fetch_add(1);
@@ -596,8 +688,8 @@ static ffi::Error PbatchTokenSolve(
         out_values_buf->typed_data(), e->dtype, CUDSS_LAYOUT_COL_MAJOR),
         "cudssMatrixCreateDn x (solve)");
 
-    cudssStatus_t solve_status = cudssExecute(e->handle, CUDSS_PHASE_SOLVE,
-        e->config, e->data, e->A, xmat, bmat);
+    cudssStatus_t solve_status = execute(e.get(), stream, CUDSS_PHASE_SOLVE,
+                                         xmat, bmat);
     cudssMatrixDestroy(bmat);
     cudssMatrixDestroy(xmat);
     if (solve_status != CUDSS_STATUS_SUCCESS) {
@@ -641,7 +733,8 @@ static ffi::Error PbatchTokenQuery(
     const int64_t memory_id,
     const int64_t emulation_bits,
     const int64_t downcast_id,
-    const int64_t solve_only
+    const int64_t solve_only,
+    const int64_t mg_mask
 ) {
     PhaseLease lease;
     if (auto err = token_begin_phase<T>(stream, token_in, device_id, &lease);
@@ -655,10 +748,10 @@ static ffi::Error PbatchTokenQuery(
                                        columns_buf, fingerprint_buf, 1,
                                        device_id, mtype_id, mview_id,
                                        reordering_id, memory_id, emulation_bits,
-                                       downcast_id, solve_only, &e);
+                                       downcast_id, solve_only, mg_mask, &e);
             err.failure()) return err;
-        CUDSS_TOKEN_CHECK(cudssExecute(e->handle, CUDSS_PHASE_FACTORIZATION,
-            e->config, e->data, e->A, e->x_dummy, e->b_dummy),
+        CUDSS_TOKEN_CHECK(execute(e.get(), stream, CUDSS_PHASE_FACTORIZATION,
+            e->x_dummy, e->b_dummy),
             "cudssExecute factorization (rebuild)");
         auto& r = BatchTokenRegistry::instance();
         r.rebuilds.fetch_add(1);
@@ -750,7 +843,8 @@ static ffi::Error PbatchTokenQuery(
             .Attr<int64_t>("memory_id") \
             .Attr<int64_t>("emulation_bits") \
             .Attr<int64_t>("downcast_id") \
-            .Attr<int64_t>("solve_only")); \
+            .Attr<int64_t>("solve_only") \
+            .Attr<int64_t>("mg_mask")); \
     \
     XLA_FFI_DEFINE_HANDLER(kPbatchTokenFactorize##TypeName, (PbatchTokenNumeric<DataType, false>), \
         ffi::Ffi::Bind() \
@@ -768,7 +862,8 @@ static ffi::Error PbatchTokenQuery(
             .Attr<int64_t>("memory_id") \
             .Attr<int64_t>("emulation_bits") \
             .Attr<int64_t>("downcast_id") \
-            .Attr<int64_t>("solve_only")); \
+            .Attr<int64_t>("solve_only") \
+            .Attr<int64_t>("mg_mask")); \
     \
     XLA_FFI_DEFINE_HANDLER(kPbatchTokenRefactorize##TypeName, (PbatchTokenNumeric<DataType, true>), \
         ffi::Ffi::Bind() \
@@ -786,7 +881,8 @@ static ffi::Error PbatchTokenQuery(
             .Attr<int64_t>("memory_id") \
             .Attr<int64_t>("emulation_bits") \
             .Attr<int64_t>("downcast_id") \
-            .Attr<int64_t>("solve_only")); \
+            .Attr<int64_t>("solve_only") \
+            .Attr<int64_t>("mg_mask")); \
     \
     XLA_FFI_DEFINE_HANDLER(kPbatchTokenSolve##TypeName, PbatchTokenSolve<DataType>, \
         ffi::Ffi::Bind() \
@@ -806,7 +902,8 @@ static ffi::Error PbatchTokenQuery(
             .Attr<int64_t>("emulation_bits") \
             .Attr<int64_t>("downcast_id") \
             .Attr<int64_t>("solve_only") \
-            .Attr<int64_t>("solve_mode")); \
+            .Attr<int64_t>("solve_mode") \
+            .Attr<int64_t>("mg_mask")); \
     \
     XLA_FFI_DEFINE_HANDLER(kPbatchTokenQuery##TypeName, PbatchTokenQuery<DataType>, \
         ffi::Ffi::Bind() \
@@ -837,7 +934,8 @@ static ffi::Error PbatchTokenQuery(
             .Attr<int64_t>("memory_id") \
             .Attr<int64_t>("emulation_bits") \
             .Attr<int64_t>("downcast_id") \
-            .Attr<int64_t>("solve_only"));
+            .Attr<int64_t>("solve_only") \
+            .Attr<int64_t>("mg_mask"));
 
 DEFINE_PBATCH_TOKEN_FFI_HANDLERS(f32, ffi::F32);
 DEFINE_PBATCH_TOKEN_FFI_HANDLERS(f64, ffi::F64);

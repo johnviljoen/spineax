@@ -19,6 +19,7 @@ This currently supports:
 - ***all*** cuDSS ***solvers*** (general, symmetric, symmetric positive defnite, hermitian, hermitian positive definite) ([example](examples/cudss/solver_types.py))
 - ***all*** cuDSS ***outputs*** ([example](examples/cudss/outputs.py), even in the batched case!)
 - Batches of ***heterogeneous sparsity patterns***, and even ***heterogeneous sizes***! ([example](examples/cudss/heterogeneous_batch.py))
+- cuDSS ***multi-GPU (MG) mode***: `analyze(..., devices=(0, 1))` or `CuDSS(devices=(0, 1))` factorizes and solves one system across several GPUs of one process (operands stay on `device_id`; MG phases are synchronous; no `btf_colamd`/`colamd` reordering)
 
 We have also added a ***new Lineax-based API***, which is now the recommended method of interfacing with spineax ([example](examples/cudss/lineax_solver.py)).
 
