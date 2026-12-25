@@ -10,7 +10,7 @@ I built this repo as part of a project to GPU-batch solve many IPOPT optimizatio
 
 ## cuDSS
 
-I expose ***most*** features of cuDSS (as of 0.8.0) to JAX with ***zero-copy arrays*** and ***full FFI jit/vmap integration*** including custom batching functionality to expose more information than cuDSS currently supports.
+I expose ***most*** features of cuDSS to JAX with ***zero-copy arrays*** and ***full FFI jit/vmap integration*** including custom batching functionality to expose more information than cuDSS currently supports.
 
 This currently supports:
 - ***zero-copies between JAX and cuDSS***
@@ -19,6 +19,7 @@ This currently supports:
 - ***all*** cuDSS ***solvers*** (general, symmetric, symmetric positive defnite, hermitian, hermitian positive definite) ([example](examples/cudss/solver_types.py))
 - ***all*** cuDSS ***outputs*** ([example](examples/cudss/outputs.py), even in the batched case!)
 - Batches of ***heterogeneous sparsity patterns***, and even ***heterogeneous sizes***! ([example](examples/cudss/heterogeneous_batch.py))
+- cuDSS ***multi-GPU (MG) mode***: `analyze(..., devices=(0, 1))` or `CuDSS(devices=(0, 1))` factorizes and solves one system across several GPUs of one process (operands stay on `device_id`; MG phases are synchronous; no `btf_colamd`/`colamd` reordering)
 
 We have also added a ***new Lineax-based API***, which is now the recommended method of interfacing with spineax ([example](examples/cudss/lineax_solver.py)).
 
@@ -27,6 +28,7 @@ We have also added a ***new Lineax-based API***, which is now the recommended me
 Requirements:
 * An NVIDIA GPU of **Turing generation (compute capability 7.5) or newer**
 * **CUDA 13**
+* **cuDSS 1.0 or newer**
 * **Python 3.12 or newer**
 * Linux x86-64 only
 
