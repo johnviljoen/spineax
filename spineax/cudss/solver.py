@@ -106,7 +106,7 @@ class FactorToken(eqx.Module):
     batch_size: int = eqx.field(static=True)  # 1 unless minted by the explicit door
     mtype_id: int = eqx.field(static=True)
     mview_id: int = eqx.field(static=True)
-    devices: tuple = eqx.field(static=True)  # sorted; () = single GPU
+    devices: tuple = eqx.field(static=True)  # sorted; () = no MG mode
     reordering_id: int = eqx.field(static=True)  # cudssReorderingAlg_t 0-5
     memory_id: int = eqx.field(static=True)  # 0 device, 1 hybrid host+device
     emulation_bits: int = eqx.field(static=True)
@@ -533,8 +533,8 @@ def _knob_id(table, value, what):
 
 
 def _device_tuple(devices) -> tuple:
-    """``devices=(0, 1, 3)`` as a sorted tuple of CUDA ordinals; () means
-    single GPU. The handler checks them against the calling GPU."""
+    """``devices=(0, 1, 3)`` as a sorted tuple of CUDA ordinals; () means no
+    MG mode. The handler checks them against the calling GPU."""
     if devices is None:
         return ()
     try:
@@ -590,7 +590,8 @@ def analyze(
     all GPUs: it is the plain single-GPU mode, on the GPU holding the arrays.
     The numbers are CUDA ordinals (``jax.Device.local_hardware_id``) and must
     include the GPU holding the arrays. The arrays stay there; cuDSS moves
-    the work. MG mode does not support the
+    the work. A single GPU, ``devices=(0,)``, runs MG mode on it, which lets
+    you try the multi-GPU code on a one-GPU machine. MG mode does not support the
     btf_colamd/colamd reorderings, and its phases block the host. JAX
     preallocates most of every GPU it sees, so set
     ``XLA_PYTHON_CLIENT_PREALLOCATE=false`` (or a small
@@ -627,7 +628,7 @@ def analyze(
     if matching_id not in (0, 6) and reordering_id in (1, 2):
         raise ValueError("matching must be auto or none with BTF/COLAMD reordering")
     devices = _device_tuple(devices)
-    if len(devices) > 1 and reordering_id in (1, 2):
+    if devices and reordering_id in (1, 2):
         raise ValueError(
             "spineax tokens: cuDSS multi-GPU mode does not support the "
             "btf_colamd/colamd reorderings"

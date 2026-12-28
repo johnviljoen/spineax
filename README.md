@@ -38,6 +38,7 @@ solver = cudss.CuDSS(devices=(0, 3))  # the same through Lineax
 ```
 
 - The matrix, right-hand side and solution stay on the GPU they are on, which must be in `devices`. cuDSS spreads the factors and the work.
+- `devices=(0,)` runs MG mode on a single GPU, to try the code on a one-GPU machine. Leaving out `devices` does not mean all GPUs: you get the plain single-GPU mode, on the GPU that holds the arrays.
 - Set `XLA_PYTHON_CLIENT_PREALLOCATE=false`, otherwise JAX reserves most of the memory on every GPU and leaves little for cuDSS.
 - The `colamd` and `btf_colamd` reorderings are not supported.
 

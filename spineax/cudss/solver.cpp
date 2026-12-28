@@ -77,8 +77,9 @@ struct BatchFactorEntry {
     cudssMatrix_t x_dummy = nullptr;
     cudssMatrix_t b_dummy = nullptr;
     // The GPUs the handle spans, the calling GPU first (cudssCreateMg wants it
-    // at index 0). Single-GPU entries have exactly one.
+    // at index 0). One GPU unless `mg`; MG mode also runs on a single GPU.
     std::vector<int> devices;
+    bool mg = false;               // cuDSS MG mode
     std::vector<cudaStream_t> mg_streams;  // MG only: one per GPU, ours, given to cuDSS
     cudaStream_t stream = nullptr; // XLA's stream at analysis; cuDSS stays on it
     cudaEvent_t done = nullptr;    // recorded after each phase; the destructor waits for it
@@ -88,8 +89,6 @@ struct BatchFactorEntry {
     cudaDataType_t dtype = CUDA_R_64F;
     cudssMatrixType_t mtype = CUDSS_MTYPE_SYMMETRIC;
     cudssMatrixViewType_t mview = CUDSS_MVIEW_UPPER;
-
-    bool multi_gpu() const { return devices.size() > 1; }
 
     // MG work runs on mg_streams; wait for it on the CPU before XLA goes on.
     // The CPU, not an event on XLA's stream: see openxla/xla#52488.
@@ -371,12 +370,12 @@ static ffi::Error create_entry(
     e->stream = stream;
     // The calling GPU leads, since cudssCreateMg requires it at index 0;
     // cuDSS >= 1.0 accepts any order for the rest (CUDSS-1167).
-    // `devices` empty = single GPU.
+    // `devices` empty = the plain single-GPU path; one device = MG mode on it.
     e->devices.push_back(device);
     for (int64_t d : devices)
         if (d != device) e->devices.push_back(static_cast<int>(d));
-    if (devices.size() > 0 &&
-        std::find(devices.begin(), devices.end(), device) == devices.end()) {
+    e->mg = devices.size() > 0;
+    if (e->mg && std::find(devices.begin(), devices.end(), device) == devices.end()) {
         return ffi::Error::Internal(
             "spineax token: devices must include GPU " +
             std::to_string(device) + ", which holds the arrays");
@@ -424,15 +423,14 @@ static ffi::Error create_entry(
             "spineax pbatch token: invalid mview_id (0 full, 1 upper, 2 lower)");
     }
 
-    if (e->multi_gpu()) {
-        // cuDSS MG mode: one process, several GPUs of one node. The CSR, rhs
+    if (e->mg) {
+        // cuDSS MG mode: one process, the listed GPUs of one node. The CSR, rhs
         // and solution stay on the XLA device; cuDSS distributes the work on
         // streams we give it. No event between them and XLA's stream: every
         // phase starts after the host has waited for `stream` (see
         // token_begin_phase and below), so its inputs are ready, and ends with
         // the host waiting for our streams (wait_mg), so its outputs are
-        // written. cuDSS 1.0 documents MG phases as synchronous, so that wait
-        // is free today; it keeps MG correct if cuDSS lifts that limitation.
+        // written before XLA reads them.
         const int count = static_cast<int>(e->devices.size());
         CUDSS_TOKEN_CHECK(cudssCreateMg(&e->handle, count, e->devices.data()),
                           "cudssCreateMg (do all GPUs in devices exist?)");
@@ -853,7 +851,7 @@ static ffi::Error PbatchTokenQuery(
     #undef QUERY_DEVICE_ARRAY
     // cudssDataGet is not documented to write on the MG streams: wait for the
     // whole GPU.
-    if (e->multi_gpu()) CUDA_TOKEN_CHECK(cudaDeviceSynchronize());
+    if (e->mg) CUDA_TOKEN_CHECK(cudaDeviceSynchronize());
     CUDA_TOKEN_CHECK(cudaEventRecord(e->done, stream));
     return ffi::Error::Success();
 }
