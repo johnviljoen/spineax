@@ -725,7 +725,8 @@ def test_inertia_heterogeneous_batch_attribution():
         jax.jit(lambda d: cudss.inertia(d, batch_size=4))(data).block_until_ready()
 
 
-def test_query_inertia_under_vmap():
+@pytest.mark.parametrize("wrap", [jax.jit, lambda f: f], ids=["jit", "eager"])
+def test_query_inertia_under_vmap(wrap):
     """query composes with vmap: ONE block query, input-ordered fields (diag,
     scales) split per block, block-global fields broadcast. Per-element
     inertia(query(token)) is what an IPM's inertia-correction loop reads
@@ -749,7 +750,7 @@ def test_query_inertia_under_vmap():
     )
     vals = jnp.asarray(np.stack([np.triu(A)[mask] for A in blocks]))
 
-    @jax.jit
+    @wrap
     @jax.vmap
     def per_block(v):
         t = cudss.analyze(

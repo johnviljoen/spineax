@@ -76,6 +76,10 @@ struct BatchFactorEntry {
     cudssMatrix_t A = nullptr;
     cudssMatrix_t x_dummy = nullptr;
     cudssMatrix_t b_dummy = nullptr;
+    // Our copy of the CSR columns, or null. For general matrices with matching
+    // and scaling, cuDSS 1.0 factorizes from the columns pointer it saw at
+    // analysis and ignores a new one; XLA may have freed that buffer by then.
+    int32_t* columns = nullptr;
     // The GPUs the handle spans, the calling GPU first (cudssCreateMg wants it
     // at index 0). One GPU unless `mg`; MG mode also runs on a single GPU.
     std::vector<int> devices;
@@ -113,13 +117,14 @@ struct BatchFactorEntry {
         if (data && handle) cudssDataDestroy(handle, data);
         if (config) cudssConfigDestroy(config);
         if (handle) cudssDestroy(handle);
+        if (columns) cudaFree(columns);
         for (cudaStream_t s : mg_streams) cudaStreamDestroy(s);
         if (previous_device >= 0) cudaSetDevice(previous_device);
     }
 };
 
 // An id names ONE immutable numeric state, forever: analyze mints an id,
-// every numeric phase renames its entry to a fresh id (rekey), and a call
+// every numeric phase gives its entry a fresh id (release + insert), and a call
 // arriving with an id that is no longer resident — renamed away or LRU-
 // evicted, the same thing from here — rebuilds the state it describes from
 // its own operands (every phase call carries the full CSR data, zero-copy).
@@ -180,16 +185,6 @@ struct BatchTokenRegistry {
             lru.push_front(id);
         }
         return id;  // victims destroyed here, outside the lock
-    }
-    // Rename a live entry: a numeric phase consumes its input state's name.
-    int32_t rekey(int32_t old_id, const std::shared_ptr<BatchFactorEntry>& e) {
-        std::lock_guard<std::mutex> lk(mu);
-        entries.erase(old_id);
-        lru.remove(old_id);
-        int32_t id = fresh_id_locked();
-        entries[id] = e;
-        lru.push_front(id);
-        return id;
     }
     bool release(int32_t id) {
         std::shared_ptr<BatchFactorEntry> victim;
@@ -260,7 +255,7 @@ static ffi::Error token_begin_phase(cudaStream_t stream,
         if (!e) return ffi::Error::Success();
 
         std::unique_lock<std::mutex> operation_lk(e->operation_mu);
-        // A numeric phase may have rekeyed this entry while this thread was
+        // A numeric phase may have renamed this entry while this thread was
         // waiting. Retry the lookup so a diverged token rebuilds its own state.
         if (!r.maps_to(ids[0], e)) continue;
         if (e->devices[0] != device) {
@@ -333,7 +328,8 @@ static ffi::Error batch_token_repoint(
             "pattern instead of editing the token's leaves.");
     }
     CUDSS_TOKEN_CHECK(cudssMatrixSetCsrPointers(e->A,
-        offsets_buf.typed_data(), NULL, columns_buf.typed_data(),
+        offsets_buf.typed_data(), NULL,
+        e->columns ? e->columns : columns_buf.typed_data(),
         values_buf.typed_data()), "cudssMatrixSetCsrPointers");
     return ffi::Error::Success();
 }
@@ -385,6 +381,14 @@ static ffi::Error create_entry(
     CUDA_TOKEN_CHECK(cudaMemcpyAsync(e->fp, fingerprint_buf.typed_data(),
                                      sizeof(e->fp), cudaMemcpyDeviceToHost,
                                      stream));
+    if (mtype_id == 0 && (matching_id == CUDSS_MATCHING_ALG_AUTO ||
+                          matching_id == CUDSS_MATCHING_ALG_MAX_DIAG_PRODUCT)) {
+        CUDA_TOKEN_CHECK(cudaMalloc(reinterpret_cast<void**>(&e->columns),
+                                    columns_buf.size_bytes()));
+        CUDA_TOKEN_CHECK(cudaMemcpyAsync(e->columns, columns_buf.typed_data(),
+                                         columns_buf.size_bytes(),
+                                         cudaMemcpyDeviceToDevice, stream));
+    }
     CUDA_TOKEN_CHECK(cudaStreamSynchronize(stream));
     e->batch = batch_size;
     const int64_t N = offsets_buf.element_count() - 1;
@@ -498,7 +502,7 @@ static ffi::Error create_entry(
     // at its own call's buffers before executing (zero-copy discipline).
     CUDSS_TOKEN_CHECK(cudssMatrixCreateCsr(&e->A, N, N, NNZ,
         const_cast<int32_t*>(offsets_buf.typed_data()), NULL,
-        const_cast<int32_t*>(columns_buf.typed_data()),
+        e->columns ? e->columns : const_cast<int32_t*>(columns_buf.typed_data()),
         const_cast<nat*>(csr_values_buf.typed_data()),
         CUDA_R_32I, CUDA_R_32I, e->dtype,
         e->mtype, e->mview, CUDSS_BASE_ZERO), "cudssMatrixCreateCsr");
@@ -612,18 +616,27 @@ static ffi::Error PbatchTokenNumeric(
                                               columns_buf, fingerprint_buf,
                                               csr_values_buf); err.failure()) return err;
     }
-    CUDSS_TOKEN_CHECK(cudssExecute(e->handle,
+    // A numeric phase consumes its input state's name. Take the entry out of
+    // the cache BEFORE its factors are overwritten: if the phase fails, no id
+    // names the half-written factors, and the old token rebuilds its state.
+    if (!rebuilt) r.release(lease.token_id);
+    cudssStatus_t status = cudssExecute(e->handle,
         (kRefactorize && !rebuilt) ? CUDSS_PHASE_REFACTORIZATION
                                    : CUDSS_PHASE_FACTORIZATION,
-        e->config, e->data, e->A, e->x_dummy, e->b_dummy),
-        "cudssExecute factorization");
+        e->config, e->data, e->A, e->x_dummy, e->b_dummy);
+    if (status != CUDSS_STATUS_SUCCESS) {
+        // The entry is destroyed on return; work it did launch must finish.
+        cudaStreamSynchronize(stream);
+        return ffi::Error::Internal(
+            "spineax pbatch token: cuDSS factorization failed (status " +
+            std::to_string(static_cast<int>(status)) + ")");
+    }
     CUDA_TOKEN_CHECK(e->wait_mg());
     CUDA_TOKEN_CHECK(cudaEventRecord(e->done, stream));
 
-    // A numeric phase consumes its input state's name: the entry moves to a
-    // fresh id, so every id ever handed out names one immutable state.
-    int32_t new_id = rebuilt ? r.insert(e) : r.rekey(lease.token_id, e);
-    return token_write_id(stream, token_out, new_id);
+    // Back in under a fresh id, so every id ever handed out names one
+    // immutable state. insert() makes room, which keeps the cache bounded.
+    return token_write_id(stream, token_out, r.insert(e));
 }
 
 // solve: block SOLVE (multi-RHS via the layout identity on the block system)
@@ -711,7 +724,12 @@ static ffi::Error PbatchTokenSolve(
     cudssMatrixDestroy(bmat);
     cudssMatrixDestroy(xmat);
     if (solve_status != CUDSS_STATUS_SUCCESS) {
-        e->wait_mg();  // work it did launch must finish
+        // cuDSS does not allow its data object to be used again after a
+        // failure. Finish the work it did launch, then drop the entry: the
+        // next call with this token rebuilds it.
+        cudaStreamSynchronize(stream);
+        e->wait_mg();
+        BatchTokenRegistry::instance().release(lease.token_id);
         return ffi::Error::Internal(
             "spineax pbatch token: cuDSS solve failed (status " +
             std::to_string(static_cast<int>(solve_status)) + ")");

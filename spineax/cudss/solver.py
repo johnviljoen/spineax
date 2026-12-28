@@ -579,6 +579,8 @@ def analyze(
     ``pivoting`` selects cuDSS pivoting. Use ``diagonal`` for per-matrix inertia.
     ``matching`` selects cuDSS matching and scaling. "auto" lets cuDSS choose by
     matrix type; "none" disables it (the cuDSS 0.8 default).
+    With matching, cuDSS uses the values given here, so pass real ones, not
+    placeholders.
     Precision changes require checking residuals and, when needed, refinement.
     Every knob also accepts the raw cuDSS enum int.
 
@@ -590,10 +592,12 @@ def analyze(
     all GPUs: it is the plain single-GPU mode, on the GPU holding the arrays.
     The numbers are CUDA ordinals (``jax.Device.local_hardware_id``) and must
     include the GPU holding the arrays. The arrays stay there; cuDSS moves
-    the work. A single GPU, ``devices=(0,)``, runs MG mode on it, which lets
-    you try the multi-GPU code on a one-GPU machine. MG mode does not support the
-    btf_colamd/colamd reorderings, and its phases block the host. JAX
-    preallocates most of every GPU it sees, so set
+    the work. A single GPU, ``devices=(0,)``, runs MG mode on it, to
+    try the multi-GPU code on a one-GPU machine. MG mode does not support the
+    btf_colamd/colamd reorderings. With amd and none on several GPUs, the
+    solution can be wrong when another GPU in ``devices`` is busy (spineax
+    warns). MG phases block the host. JAX preallocates most of every GPU it
+    sees, so set
     ``XLA_PYTHON_CLIENT_PREALLOCATE=false`` (or a small
     ``XLA_PYTHON_CLIENT_MEM_FRACTION``) to leave room for cuDSS on the
     other GPUs.
@@ -632,6 +636,14 @@ def analyze(
         raise ValueError(
             "spineax tokens: cuDSS multi-GPU mode does not support the "
             "btf_colamd/colamd reorderings"
+        )
+    if len(devices) > 1 and reordering_id in (3, 5):
+        # the MG solve does not wait until every GPU has cleared its vectors
+        warnings.warn(
+            "spineax: with the amd and none reorderings on several GPUs, the "
+            "solution can be wrong when another GPU in devices is busy; the "
+            "default reordering avoids this for normal systems",
+            stacklevel=2,
         )
     cfg = (
         devices,
@@ -1200,7 +1212,7 @@ def _make_query(suffix, dtype, n, tree, cfg):
         batched = []
         for field, a in zip(_QUERY_FIELDS, outs):
             if field == "inertia_is_broadcast":
-                a = a | (axis_size > 1)
+                a = jnp.asarray(a) | (axis_size > 1)  # a Python bool outside jit
             if field in _QUERY_SPLIT_FIELDS:
                 batched.append(a.reshape(axis_size, n))
             else:

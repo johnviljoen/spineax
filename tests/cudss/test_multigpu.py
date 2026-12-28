@@ -8,6 +8,7 @@ other GPUs (the conftest-free default here sets it before JAX starts).
 """
 
 import os
+import warnings
 
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
@@ -259,6 +260,21 @@ def test_mg_noncontiguous_device_list():
     assert t.devices == _gpus(0, 3)
     ref = np.linalg.solve(A.toarray(), np.ones(A.shape[0]))
     np.testing.assert_allclose(np.asarray(x), ref, rtol=1e-8)
+
+
+@needs_2_gpus
+def test_mg_warns_about_amd_and_none():
+    A = _laplacian(5)
+    v, o, c = _csr(A, "upper")
+    for reordering in ("amd", "none", 3, 5):
+        with pytest.warns(UserWarning, match="solution can be wrong"):
+            cudss.analyze(v, o, c, devices=_gpus(0, 1), reordering=reordering)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for reordering in ("default", "nested_dissection"):
+            cudss.analyze(v, o, c, devices=_gpus(0, 1), reordering=reordering)
+        for devices in (None, _gpus(0)):
+            cudss.analyze(v, o, c, devices=devices, reordering="amd")
 
 
 def test_mg_rejects_bad_configs():
